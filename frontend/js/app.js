@@ -46,10 +46,81 @@ if (globalThis.ResizeObserver) new ResizeObserver(renderHandOverlay).observe($('
 else window.addEventListener('resize', renderHandOverlay);
 $('preview').addEventListener('load', renderHandOverlay);
 
+let esp32UrlDirty = false;
+function updateEsp32(esp32) {
+  if (!esp32 || !$('esp32-status')) return;
+  const badge = $('esp32-badge');
+  badge.textContent = esp32.connected ? `● Online${esp32.latency_ms != null ? ` · ${esp32.latency_ms}ms` : ''}` : '○ Offline';
+  badge.className = `esp32-badge ${esp32.connected ? 'online' : 'offline'}`;
+  if (!esp32UrlDirty && esp32.url && document.activeElement !== $('esp32-url')) {
+    $('esp32-url').value = esp32.url;
+  }
+  if (esp32.speed != null && document.activeElement !== $('esp32-speed')) {
+    $('esp32-speed').value = String(esp32.speed);
+    $('esp32-speed-value').textContent = String(esp32.speed);
+  }
+  if (typeof esp32.auto_send === 'boolean') $('esp32-auto').checked = esp32.auto_send;
+  if (typeof esp32.stop_on_no_hand === 'boolean') $('esp32-stop-no-hand').checked = esp32.stop_on_no_hand;
+
+  $('esp32-status').textContent = esp32.connected
+    ? `ESP32 connected (${esp32.url})`
+    : `ESP32 offline${esp32.last_error ? ` · ${esp32.last_error}` : ''}`;
+  const tx = esp32.last_command || '—';
+  const via = esp32.last_gesture ? ` (${esp32.last_gesture.replaceAll('_', ' ')})` : '';
+  $('esp32-last').textContent = `Last TX: ${tx}${via}`;
+  const entries = (esp32.log || []).slice(0, 8).map(item => `${item.time}  ${item.ok ? '✓' : '✗'} ${item.event} · ${item.detail}`);
+  $('esp32-log').textContent = entries.join('\n');
+}
+
+async function saveEsp32Config(ping = false) {
+  esp32UrlDirty = false;
+  const payload = {
+    url: $('esp32-url').value.trim(),
+    speed: +$('esp32-speed').value,
+    auto_send: $('esp32-auto').checked,
+    stop_on_no_hand: $('esp32-stop-no-hand').checked,
+    ping,
+  };
+  try {
+    const state = await request('esp32/config', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    updateEsp32(state);
+  } catch (e) {
+    error(`ESP32 config error: ${e.message}`);
+  }
+}
+
+async function sendEsp32Command(command) {
+  try {
+    const state = await request('esp32/command', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({command, gesture: 'manual'}),
+    });
+    updateEsp32(state);
+  } catch (e) {
+    error(`ESP32 command error: ${e.message}`);
+  }
+}
+
+$('esp32-url').addEventListener('input', () => { esp32UrlDirty = true; });
+$('esp32-url').addEventListener('keydown', e => { if (e.key === 'Enter') saveEsp32Config(true); });
+$('esp32-connect').onclick = () => saveEsp32Config(true);
+$('esp32-speed').oninput = () => { $('esp32-speed-value').textContent = $('esp32-speed').value; };
+$('esp32-speed').onchange = () => saveEsp32Config(false);
+$('esp32-auto').onchange = () => saveEsp32Config(false);
+$('esp32-stop-no-hand').onchange = () => saveEsp32Config(false);
+document.querySelectorAll('.esp32-cmd').forEach(btn => {
+  btn.onclick = () => sendEsp32Command(btn.dataset.cmd);
+});
+
 function clearResult() {
   $('gesture').textContent = 'No gesture detected'; $('score').textContent = 'Waiting for an image';
   $('class-scores').textContent = '';
-  $('function').textContent = 'Function: —';
+  $('function').textContent = 'Action: —';
   $('prediction-icon').textContent = '↗';
   $('confidence-bar').style.width = '0%';
   $('overlay').hidden = true; $('timing').textContent = '— ms · — FPS';
@@ -63,10 +134,11 @@ function display(result, fps = null) {
   const prediction = name && result.predictions.find(p => p.class_name === name);
   const label = name ? prediction?.display_name || gestureLabels[name] || name.replaceAll('_', ' ') : 'No gesture detected';
   $('gesture').textContent = label;
-  $('prediction-icon').textContent = ({open_palm: '✋', thumbs_up: '👍', ok: '👌'})[name] || '↗';
+  $('prediction-icon').textContent = ({open_palm: '✋', like: '👍', thumbs_up: '👍', ok: '👌', circle: '👌', point_left: '👈', point_right: '👉'})[name] || '↗';
   $('confidence-bar').style.width = prediction ? `${prediction.confidence * 100}%` : '0%';
   const gestureFunction = prediction?.function || gestureFunctions[name];
-  $('function').textContent = name && gestureFunction ? `Function: ${gestureFunction} (display only)` : 'Function: —';
+  $('function').textContent = name && gestureFunction ? `Action: ${gestureFunction}` : 'Action: —';
+  updateEsp32(result.esp32);
   $('score').textContent = result.joint_verified
     ? `${result.joint_corrected ? 'Joint check corrected the image model' : 'Joint check confirms the image model'} · ${gestureLabels[result.joint_gesture] || result.joint_gesture}; image model favored ${gestureLabels[result.model_top_class] || result.model_top_class} (${(result.model_top_confidence * 100).toFixed(1)}%)`
     : prediction ? `${(prediction.confidence * 100).toFixed(1)}% confidence · hand crop` : result.rejection_reason || 'Waiting for a stable prediction above threshold';
@@ -202,6 +274,7 @@ try {
   loadedCheckpoint = model.checkpoint_sha256;
   gestureFunctions = model.gesture_functions || {};
   gestureLabels = model.gesture_labels || {};
+  updateEsp32(model.esp32);
   $('connection').textContent = ready ? '● Model ready' : '○ Model unavailable';
   $('notice').textContent = ready ? model.limitations : model.error || 'Train the model before running recognition.';
   $('architecture').textContent = model.architecture || 'YOLOv8n-cls (planned)';
@@ -271,7 +344,7 @@ $('save-example').onclick = async () => {
   const label = $('example-label').value;
   const count = Math.min(20, Math.max(1, Number.parseInt($('example-count').value, 10) || 1));
   $('example-count').value = String(count);
-  if (!['ok','thumbs_up','open_palm'].includes(label)) {
+  if (!['open_palm','thumbs_up','point_left','point_right','circle'].includes(label)) {
     error('Choose the actual gesture before saving an example.'); return;
   }
   const video = $('video');
